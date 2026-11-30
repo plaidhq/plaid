@@ -367,6 +367,12 @@ pub fn endpoint(mut setting: impl FnMut(&str) -> Option<String>) -> Endpoint {
     )
 }
 
+/// `ep` when it can take a request: filled in, and a local server or a stored key (`has_key(base)`).
+/// Background learning runs only then, rather than a failing request per dictation.
+pub fn usable(ep: Endpoint, has_key: impl FnOnce(&str) -> bool) -> Option<Endpoint> {
+    (!ep.base.is_empty() && (loopback(&ep.base) || has_key(&ep.base))).then_some(ep)
+}
+
 /// `extra`: JSON object merged over the body (llmExtraBody), e.g. to turn off reasoning.
 pub fn request(
     ep: &Endpoint,

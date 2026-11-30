@@ -511,6 +511,8 @@ impl Settings {
             r.update(cx, |r, cx| r.shown(cx));
         } else if let Ok(b) = v.clone().downcast::<board::Board>() {
             b.update(cx, |b, cx| b.shown(cx));
+        } else if let Ok(d) = v.clone().downcast::<dictionary::Dictionary>() {
+            d.update(cx, |d, cx| d.shown(cx));
         }
     }
 

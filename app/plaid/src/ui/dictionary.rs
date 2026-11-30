@@ -2,12 +2,13 @@
 //! manual edits, rules learned from them, and the learning switches.
 use super::mav::*;
 use super::{Model, Page, Settings, bool_str, field, on_unless_zero, pick_list};
-use crate::config;
+use crate::{config, secret};
 use chrono::Local;
 use gpui_kit::base::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use plaid_core::hotwords::{self, Snapshot};
+use plaid_core::llm;
 use plaid_core::store::{AUTO_RULES, AutoRule, Fix, Learn, Store, write_atomic};
 use plaid_core::text::trim_ws;
 use std::collections::{HashMap, HashSet};
@@ -291,6 +292,8 @@ pub struct Dictionary {
     /// The two learning thresholds (learnEditHits, learnRewriteHits).
     edit_hits: Entity<InputState>,
     rewrite_hits: Entity<InputState>,
+    /// The base URL last looked up in the keychain and whether it has a key (`no_llm`).
+    llm_key: Option<(String, bool)>,
 }
 
 impl Dictionary {
@@ -374,6 +377,7 @@ impl Dictionary {
             confirm: false,
             sheet: None,
             overlay_focus: cx.focus_handle(),
+            llm_key: None,
         }
     }
 
@@ -720,8 +724,35 @@ impl Dictionary {
     }
 
     /// Background checking is on but no LLM can do it: no endpoint on 服务.
-    fn no_llm(&self) -> bool {
-        on_unless_zero("autoLearn") && config::value("llmBaseUrl").is_none()
+    /// 后台校对 is on but has no LLM: Cloud mode signed out, or the BYOK endpoint not usable (`llm::usable`, the
+    /// controller's check). The keychain answer is cached per base URL until the page is shown again.
+    fn no_llm(&mut self, cx: &App) -> bool {
+        if !on_unless_zero("autoLearn") {
+            return false;
+        }
+        let facts = &self.model.read(cx).facts;
+        if config::cloud() {
+            return !facts.cloud_token;
+        }
+        let fixture = facts.fixture;
+        let cache = &mut self.llm_key;
+        llm::usable(llm::endpoint(config::value), |base| {
+            if let Some((b, s)) = cache.as_ref()
+                && b == base
+            {
+                return *s;
+            }
+            let s = !fixture && secret::llm_key(base).is_some();
+            *cache = Some((base.to_string(), s));
+            s
+        })
+        .is_none()
+    }
+
+    /// In view again: the key may have been stored or removed on 服务.
+    pub fn shown(&mut self, cx: &mut Context<Self>) {
+        self.llm_key = None;
+        cx.notify();
     }
 
     // --- Rendering ---------------------------------------------------------------------------------------------
@@ -1387,7 +1418,7 @@ impl Dictionary {
             })
     }
 
-    fn learning(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn learning(&self, no_llm: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         let switch = |key: &'static str, label: &'static str, note: AnyElement| {
             let model = self.model.clone();
             div()
@@ -1404,7 +1435,7 @@ impl Dictionary {
                 ))
                 .child(div().pl(px(20.)).child(note))
         };
-        let note = if self.no_llm() {
+        let note = if no_llm {
             let nav = self.nav.clone();
             div()
                 .flex()
@@ -1695,6 +1726,7 @@ impl Render for Dictionary {
                 .update(cx, |s, cx| s.set_value(text, window, cx));
         }
         let d = self.derived(cx);
+        let no_llm = self.no_llm(cx);
         let this = cx.entity().downgrade();
         let overlay = if let Some(sheet) = &self.sheet {
             Some(self.sheet_view(sheet, window, cx))
@@ -1758,7 +1790,7 @@ impl Render for Dictionary {
                             .flex_col()
                             .gap(px(12.))
                             .children(self.suggestions(&d, cx))
-                            .child(self.learning(window, cx)),
+                            .child(self.learning(no_llm, window, cx)),
                     ),
             )
             .when_some(overlay, |el, sheet| {
@@ -1875,6 +1907,15 @@ pub(super) fn check(ui: &mut super::snapshot::Ui) -> Result<(), String> {
         &None,
     )?;
     expect("no-LLM hint with 打开服务", ui.has("open-service"), &None)?;
+    // Cloud mode checks through Plaid Cloud: no hint once signed in, the hint while signed out.
+    let set = |k: &str, v: serde_json::Value| config::set(k, v).map_err(|e| e.to_string());
+    set("serviceMode", "cloud".into())?;
+    ui.open(Page::Dictionary, super::Facts { cloud_token: true, ..facts() })?;
+    expect("cloud signed in: no no-LLM hint", !ui.has("open-service"), &None)?;
+    ui.open(Page::Dictionary, facts())?;
+    expect("cloud signed out: no-LLM hint", ui.has("open-service"), &None)?;
+    set("serviceMode", serde_json::Value::Null)?;
+    ui.open(Page::Dictionary, facts())?;
 
     // Thresholds: 不自动 on both leaves every learned rule a suggestion; back to the defaults re-applies it.
     let rules_in_file = || read(config::data_dir().join(AUTO_RULES)).contains(" -> ");

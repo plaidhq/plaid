@@ -1565,8 +1565,7 @@ impl Controller {
         }
     }
 
-    /// The learning endpoint: the refine settings when filled in and usable (a stored key, or a local server).
-    /// Otherwise no learning, rather than a failing request per dictation.
+    /// The learning endpoint: Plaid Cloud in Cloud mode, else the refine settings when usable (`llm::usable`).
     fn learn_submit(&mut self, id: DateTime<Utc>, raw: String, p: &mut impl Platform) {
         if p.setting("autoLearn").as_deref() == Some("0") {
             return;
@@ -1574,9 +1573,8 @@ impl Controller {
         let ep = if p.setting("serviceMode").as_deref() == Some("cloud") {
             None
         } else {
-            let Some(ep) = Self::configured(p)
-                .filter(|ep| llm::loopback(&ep.base) || p.llm_key(&ep.base).is_some())
-            else {
+            let ep = llm::endpoint(|k| p.setting(k));
+            let Some(ep) = llm::usable(ep, |base| p.llm_key(base).is_some()) else {
                 return;
             };
             Some(ep)
