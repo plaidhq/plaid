@@ -662,8 +662,9 @@ fn hud_states() -> Div {
         }))
 }
 
-/// 更新: the current version, the updater's state and its one action.
-fn update_card(cx: &App) -> Div {
+/// 更新: the current version, the updater's state and its one action, the changelog of the staged version (or of
+/// this one, when the updater installed it), and the 自动安装 switch where the app can replace itself.
+fn update_card(cx: &App, auto: AnyElement) -> Div {
     use crate::update::{self, State, Updater};
     let u = cx.try_global::<Updater>();
     let state = u.map(|u| u.state.clone()).unwrap_or_default();
@@ -673,15 +674,18 @@ fn update_card(cx: &App) -> Div {
         })
         .into_any_element()
     };
-    let apply = |label: &'static str| {
-        default_button("update-apply", label, |_, _, cx| update::apply(cx)).into_any_element()
+    let apply = |label: &'static str, live: bool| {
+        let b = default_button("update-apply", label, |_, _, cx| update::apply(cx));
+        if live { b } else { disabled(b) }.into_any_element()
     };
     let notes = |page: String| {
-        small_button("update-notes", "更新说明", move |_, _, _| {
+        small_button("update-notes", "发布页", move |_, _, _| {
             super::open_url(&page)
         })
         .into_any_element()
     };
+    let (restarting, queued) = u.map_or((false, false), |u| (u.restarting, u.queued.is_some()));
+    let mut changes = None;
     let (status, color, actions): (String, u32, Vec<AnyElement>) = match state {
         State::Idle => (String::new(), TEXT2, vec![check()]),
         State::Checking => (
@@ -693,19 +697,38 @@ fn update_card(cx: &App) -> Div {
         ),
         State::Latest => ("已是最新版本".into(), TEXT2, vec![check()]),
         State::Downloading(r) => (format!("正在下载 {}…", r.version), TEXT2, vec![]),
-        State::Ready(r, _) => (
-            format!("{} 已下载，重启后生效", r.version),
-            CYAN,
-            vec![notes(r.page), apply("重启以更新")],
-        ),
+        State::Ready(r, _) => {
+            changes = Some((
+                format!("{} 更新内容", r.version),
+                plaid_core::update::changelog(&r.notes),
+            ));
+            let status = if restarting {
+                "正在重启…".to_string()
+            } else if queued {
+                "听写结束后重启".to_string()
+            } else if update::auto() {
+                format!("{} 已下载，离开电脑 5 分钟后自动安装", r.version)
+            } else {
+                format!("{} 已下载，重启后生效", r.version)
+            };
+            (
+                status,
+                CYAN,
+                vec![apply("重启以更新", !restarting && !queued)],
+            )
+        }
         State::Available(r) => (
             format!("有新版本 {}，需要下载后手动替换", r.version),
             CYAN,
-            vec![notes(r.page.clone()), apply("下载新版本")],
+            vec![notes(r.page.clone()), apply("下载新版本", true)],
         ),
         State::Failed(e) => (e, AMBER, vec![check()]),
     };
-    let busy = u.is_some_and(|u| u.busy_note);
+    if changes.is_none() {
+        changes = u
+            .and_then(|u| u.installed.clone())
+            .map(|n| ("本次更新".to_string(), n));
+    }
     group_body()
         .child(card_head("更新", "每 30 分钟检查一次 GitHub 上的新版本"))
         .child(row(
@@ -725,9 +748,32 @@ fn update_card(cx: &App) -> Div {
                 )
                 .children(actions),
         ))
-        .when(busy, |d| {
-            d.child(row("", hint("正在听写，结束后再点「重启以更新」。")))
-        })
+        .children(
+            changes
+                .filter(|(_, n)| !n.trim().is_empty())
+                .map(|(label, n)| row(label, changelog(&n)).items_start()),
+        )
+        .children(u.is_some_and(|u| u.can_install).then_some(auto))
+}
+
+/// Changelog lines, "- " bullets drawn as dots.
+fn changelog(notes: &str) -> Div {
+    div().flex().flex_col().gap(px(4.)).pt(px(5.)).children(
+        notes.lines().filter(|l| !l.trim().is_empty()).map(|l| {
+            let l = l.trim();
+            let text = l
+                .strip_prefix("- ")
+                .or_else(|| l.strip_prefix("* "))
+                .unwrap_or(l)
+                .to_owned();
+            div()
+                .flex()
+                .gap(px(8.))
+                .line_height(px(20.))
+                .child(div().flex_none().text_color(hex(TEXT3)).child("·"))
+                .child(div().flex_1().min_w_0().child(text))
+        }),
+    )
 }
 
 /// Swift's level mapping: log scale between RMS 60 and 3000.
@@ -840,18 +886,34 @@ impl General {
             )
             .child({
                 let this = cx.entity().downgrade();
-                group_body().child(card_head("启动", "")).child(toggle_row(
-                    "launchAtLogin",
-                    crate::login::enabled(),
-                    "登录时启动",
-                    "开机后直接按键说话，不用先打开 Plaid",
-                    move |on, _, cx| {
-                        if let Err(e) = crate::login::set(on) {
-                            crate::trace::log(&format!("login item: {e}"));
-                        }
-                        let _ = this.update(cx, |_, cx| cx.notify());
-                    },
-                ))
+                let model = self.model.clone();
+                group_body()
+                    .child(card_head("启动", ""))
+                    .child(toggle_row(
+                        "launchAtLogin",
+                        crate::login::enabled(),
+                        "登录时启动",
+                        "开机后直接按键说话，不用先打开 Plaid",
+                        move |on, _, cx| {
+                            if let Err(e) = crate::login::set(on) {
+                                crate::trace::log(&format!("login item: {e}"));
+                            }
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        },
+                    ))
+                    // Windows has no relaunch-to-reopen, so the tray stays the way back there.
+                    .when(cfg!(target_os = "macos"), |d| {
+                        d.child(toggle_row(
+                            crate::tray::SHOW_KEY,
+                            crate::tray::wanted(),
+                            "在菜单栏显示图标",
+                            "隐藏后，从启动台、Spotlight 或访达再次打开 Plaid 即可回到这里",
+                            move |on, _, cx| {
+                                model.update(cx, |m, cx| m.set(crate::tray::SHOW_KEY, bool_str(on), cx));
+                                crate::tray::show(on, cx);
+                            },
+                        ))
+                    })
             })
     }
 
@@ -864,7 +926,14 @@ impl General {
             small_button(id, label, move |_, _, _| super::open_url(url))
         };
         super::page_body("about")
-            .child(update_card(cx))
+            .child(update_card(
+                cx,
+                self.toggle(
+                    "updateAuto",
+                    "自动安装更新",
+                    "新版本下载好后，在你离开电脑 5 分钟时安装并重启；退出 Plaid 时也会安装",
+                ),
+            ))
             .child(
                 group_body()
                     .child(card_head(

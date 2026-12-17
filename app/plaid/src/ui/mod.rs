@@ -26,7 +26,7 @@ use plaid_core::store::Store;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 actions!(plaid, [CloseWindow, Minimize, Quit]);
 
@@ -51,7 +51,8 @@ pub fn bind_keys(cx: &mut App) {
         _ => {}
     })
     .detach();
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    // ⌘Q: like the tray's 退出, installs a staged update on the way out.
+    cx.on_action(|_: &Quit, cx| crate::update::quit(cx));
 }
 
 /// Registers the bundled fonts and the dark palette the kit's text input draws with. Call after `gpui_kit::init`.
@@ -117,7 +118,6 @@ pub enum Page {
 }
 
 impl Page {
-    #[cfg_attr(not(feature = "snapshot"), allow(dead_code))]
     pub const ALL: [Page; 10] = [
         Page::Overview,
         Page::History,
@@ -186,6 +186,10 @@ impl Page {
             Page::Data => "data",
             Page::About => "about",
         }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Page> {
+        Page::ALL.into_iter().find(|p| p.slug() == slug)
     }
 }
 
@@ -440,8 +444,6 @@ pub struct Settings {
     pages: Vec<(Page, AnyView)>,
     /// 词典 suggestions waiting for a decision (sidebar badge); recounted when the model or hotwords.txt changes.
     pending: usize,
-    /// The page shown before the last switch: the header pill slides from its tab, the sidebar pill from its row.
-    from: Option<Page>,
     /// The settings page 设置 reopens.
     setting: Page,
     /// Each tab's (left, width) inside the nav row, measured while painting; the pill slides between them.
@@ -475,7 +477,6 @@ impl Settings {
             model,
             pages: vec![],
             pending,
-            from: None,
             setting: if page.is_setting() {
                 page
             } else {
@@ -492,9 +493,6 @@ impl Settings {
     }
 
     pub fn show(&mut self, page: Page, cx: &mut Context<Self>) {
-        if page != self.page {
-            self.from = Some(self.page);
-        }
         self.page = page;
         if page.is_setting() {
             self.setting = page;
@@ -558,13 +556,11 @@ impl Settings {
         if cx.try_global::<Live>().is_none() {
             return frame.into_any_element();
         }
-        frame
-            .with_animation(
-                ElementId::Name(format!("page-{}", self.page.slug()).into()),
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                |d, t| d.opacity(t).top(px((1. - t) * 6.)),
-            )
-            .into_any_element()
+        enter(
+            frame,
+            ElementId::Name(format!("page-{}", self.page.slug()).into()),
+        )
+        .into_any_element()
     }
 
     /// 56 px header: window lights, wordmark, page pills. Only the wordmark and the empty space drag the window,
@@ -580,13 +576,10 @@ impl Settings {
                 .find(|t| t.0 == p)
                 .map(|t| (t.1 - x0, t.2))
         };
-        // Live only (snapshots draw the pill on the tab): slide from the previous tab once both are measured.
+        // Once the tabs are measured the pill is its own element under them and springs to the shown tab; until
+        // then the tab draws it.
         let top = self.page.top();
-        let slide = cx
-            .try_global::<Live>()
-            .and(self.from.map(Page::top))
-            .filter(|&f| f != top)
-            .and_then(|f| Some((f, spot(f)?, spot(top)?)));
+        let pill = spot(top);
         let mut nav = div()
             .relative()
             .flex()
@@ -598,7 +591,7 @@ impl Settings {
                     .absolute()
                     .inset_0(),
             );
-        if let Some((from, a, b)) = slide {
+        if let Some((x, w)) = pill {
             nav = nav.child(
                 div()
                     .absolute()
@@ -606,14 +599,12 @@ impl Settings {
                     .h(px(30.))
                     .rounded_full()
                     .bg(hexa(0xffffff17))
-                    .with_animation(
-                        ElementId::Name(format!("tab-pill-{}-{}", from.slug(), top.slug()).into()),
-                        Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-                        move |d, t| {
-                            d.left(px(a.0 + (b.0 - a.0) * t))
-                                .w(px(a.1 + (b.1 - a.1) * t))
-                        },
-                    ),
+                    .with_spring("tab-pill-w", SpringAnimation::new(SNAP).to(w), |d, w| {
+                        d.w(px(w))
+                    })
+                    .with_spring("tab-pill-x", SpringAnimation::new(SNAP).to(x), |d, x| {
+                        d.map_element(|d| d.left(px(x)))
+                    }),
             );
         }
         let cloud = self.model.read(cx).facts.cloud_token;
@@ -652,7 +643,7 @@ impl Settings {
                     .px(px(12.))
                     .rounded_full()
                     .map(|d| {
-                        if on && slide.is_some() {
+                        if on && pill.is_some() {
                             d.text_color(hex(TEXT))
                         } else if on {
                             d.bg(hexa(0xffffff17)).text_color(hex(TEXT))
@@ -685,10 +676,62 @@ impl Settings {
             )
             .child(nav)
             .child(drag_area().flex_1().h_full())
-            .children(update_offer(cx))
+            .children(self.updated_notice(cx))
     }
 
-    /// 设置's page list. In the app the pill slides between rows when the previous page was a settings page too.
+    /// Right of the tabs, in the first settings window after the updater installed this version: 已更新到 x, a
+    /// link to its changelog on 关于, and ×. Closing the window dismisses it too.
+    fn updated_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let u = cx.try_global::<crate::update::Updater>()?;
+        if !u.unseen {
+            return None;
+        }
+        let notes = u.installed.as_ref().is_some_and(|n| !n.is_empty()) && self.page != Page::About;
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .pr(px(14.))
+                .child(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(hex(CYAN))
+                        .shadow(vec![glow(CYAN, 8., 0x80)]),
+                )
+                .child(
+                    div()
+                        .text_color(hex(TEXT2))
+                        .child(format!("已更新到 {}", env!("CARGO_PKG_VERSION"))),
+                )
+                .when(notes, |d| {
+                    d.child(
+                        hit("updated-notes")
+                            .px(px(4.))
+                            .text_color(hex(CYAN))
+                            .hover(|s| s.text_color(hex(TEXT)))
+                            .child("更新内容")
+                            .on_click(cx.listener(|this, _, _, cx| this.show(Page::About, cx))),
+                    )
+                })
+                .child(
+                    hit("updated-dismiss")
+                        .size(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .text_color(hex(TEXT3))
+                        .hover(|s| s.text_color(hex(TEXT)).bg(hexa(0xffffff0a)))
+                        .child("×")
+                        .on_click(|_, _, cx| crate::update::seen(cx)),
+                ),
+        )
+    }
+
+    /// 设置's page list. The pill springs from row to row.
     fn sidebar(&self, cx: &mut Context<Self>) -> Div {
         const ROW: f32 = 34.;
         const GAP: f32 = 2.;
@@ -702,30 +745,20 @@ impl Settings {
                     0.
                 }
         };
-        let slide = cx
-            .try_global::<Live>()
-            .and(self.from)
-            .filter(|f| f.is_setting() && *f != self.page)
-            .map(|f| (f, y(f), y(self.page)));
-        let mut list = div().relative().flex().flex_col().gap(px(GAP));
-        if let Some((from, a, b)) = slide {
-            list = list.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .h(px(ROW))
-                    .rounded(px(9.))
-                    .bg(hexa(0xffffff12))
-                    .with_animation(
-                        ElementId::Name(
-                            format!("side-pill-{}-{}", from.slug(), self.page.slug()).into(),
-                        ),
-                        Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-                        move |d, t| d.top(px(a + (b - a) * t)),
-                    ),
-            );
-        }
+        let mut list = div().relative().flex().flex_col().gap(px(GAP)).child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(px(ROW))
+                .rounded(px(9.))
+                .bg(hexa(0xffffff12))
+                .with_spring(
+                    "side-pill",
+                    SpringAnimation::new(SNAP).to(y(self.page)),
+                    |d, y| d.top(px(y)),
+                ),
+        );
         for p in Page::SETTINGS {
             if p == Page::Data {
                 list = list.child(div().h(px(1.)).mx(px(12.)).my(px(8.)).bg(hexa(LINE)));
@@ -742,10 +775,8 @@ impl Settings {
                     .rounded(px(9.))
                     .text_size(px(14.))
                     .map(|d| {
-                        if on && slide.is_some() {
+                        if on {
                             d.text_color(hex(TEXT))
-                        } else if on {
-                            d.bg(hexa(0xffffff12)).text_color(hex(TEXT))
                         } else {
                             d.text_color(hex(TEXT2))
                                 .hover(|s| s.text_color(hex(TEXT)).bg(hexa(0xffffff0a)))
@@ -810,23 +841,7 @@ impl Settings {
             )
             .child(format!("{words} 条记录"))
             .child(div().ml_auto())
-            // The header offers it; after 稍后 this is the quiet way back (none for a skipped version).
-            .when_some(
-                cx.try_global::<crate::update::Updater>()
-                    .filter(|u| u.prompt().is_none())
-                    .and_then(|u| u.offer())
-                    .filter(|v| config::raw("updateSkip").as_deref() != Some(*v))
-                    .map(str::to_owned),
-                |d, v| {
-                    d.child(
-                        hit("footer-update")
-                            .text_color(hex(CYAN))
-                            .hover(|s| s.text_color(hex(TEXT)))
-                            .child(format!("更新到 {v}"))
-                            .on_click(|_, _, cx| crate::update::apply(cx)),
-                    )
-                },
-            )
+            .children(footer_update(cx))
             .child(
                 hit("footer-version")
                     .hover(|s| s.text_color(hex(TEXT)))
@@ -880,54 +895,26 @@ impl Render for Settings {
     }
 }
 
-/// The header's update offer, right of the tabs: 忽略此版本 / 稍后 / 更新 (restart into the staged bundle, or the
-/// release page where the app can't replace itself).
-fn update_offer(cx: &App) -> Option<Div> {
+/// The footer's update link: 更新到 x (restart into the staged bundle, or the release page where the app can't
+/// replace itself), then what clicking it started.
+fn footer_update(cx: &App) -> Option<Stateful<Div>> {
     let u = cx.try_global::<crate::update::Updater>()?;
-    let v = u.prompt()?.to_owned();
-    let ready = matches!(u.state, crate::update::State::Ready(..));
-    let note = if u.busy_note {
-        "听写结束后再点更新".to_string()
+    let v = u.offer()?;
+    let (text, live) = if u.restarting {
+        ("正在重启…".to_string(), false)
+    } else if u.queued.is_some() {
+        ("听写结束后重启".to_string(), false)
     } else {
-        format!("新版本 {v}")
+        (format!("更新到 {v}"), true)
     };
     Some(
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .pr(px(18.))
-            .child(
-                div()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(hex(CYAN))
-                    .shadow(vec![glow(CYAN, 8., 0x80)]),
-            )
-            .child(div().mr(px(4.)).text_color(hex(TEXT2)).child(note))
-            .child(
-                hit("update-skip")
-                    .px(px(6.))
-                    .text_size(px(12.))
-                    .text_color(hex(TEXT3))
-                    .hover(|s| s.text_color(hex(TEXT)))
-                    .child("忽略此版本")
-                    .on_click(|_, _, cx| crate::update::skip(cx)),
-            )
-            .child(small_button("update-later", "稍后", |_, _, cx| {
-                crate::update::later(cx)
-            }))
-            .child(
-                default_button(
-                    "update-now",
-                    if ready { "更新" } else { "下载" },
-                    |_, _, cx| crate::update::apply(cx),
-                )
-                .h(px(24.))
-                .px(px(12.))
-                .text_size(px(12.)),
-            ),
+        hit("footer-update")
+            .text_color(hex(CYAN))
+            .child(text)
+            .when(live, |d| {
+                d.hover(|s| s.text_color(hex(TEXT)))
+                    .on_click(|_, _, cx| crate::update::apply(cx))
+            }),
     )
 }
 
@@ -1010,6 +997,17 @@ pub fn reopen(cx: &mut App) {
     open(Page::Overview, cx);
 }
 
+/// A settings or first-run window is open.
+pub fn is_open(cx: &App) -> bool {
+    cx.has_global::<Open>() || cx.has_global::<onboarding::Showing>()
+}
+
+/// The page the settings window shows, when it is open.
+pub fn current_page(cx: &App) -> Option<Page> {
+    cx.try_global::<Open>()
+        .map(|Open(_, view)| view.read(cx).page)
+}
+
 pub fn open(page: Page, cx: &mut App) {
     if let Some(Open(handle, view)) = cx.try_global::<Open>() {
         let (handle, view) = (*handle, view.clone());
@@ -1044,6 +1042,7 @@ pub fn open(page: Page, cx: &mut App) {
                 }
                 cx.remove_global::<Open>();
                 os_activate(false);
+                crate::update::seen(cx);
                 if let Some(l) = cx.try_global::<Live>() {
                     l.keys.stop_recording();
                 }

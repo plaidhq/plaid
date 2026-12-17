@@ -133,16 +133,26 @@ jobs:
       run:
         working-directory: .
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
-      - env:
-          GH_TOKEN: ${{ github.token }}
+      # The app shows the lines above the first `---` (core::update::changelog): CHANGELOG.md's section for this tag.
+      - name: Notes
         run: |
-          gh release create "$GITHUB_REF_NAME" Plaid-*.zip --repo "$GITHUB_REPOSITORY" --title "Plaid $GITHUB_REF_NAME" --generate-notes --notes "$(cat <<'EOF'
+          section=$(awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on = ($2 == v); next} on' CHANGELOG.md | sed -e '/./,$!d')
+          if [ -n "$section" ]; then printf '%s\n\n---\n\n' "$section" > notes.md; else : > notes.md; fi
+          cat >> notes.md <<'EOF'
           Not notarized (macOS) or signed for SmartScreen (Windows).
 
           - macOS 13+: macos-arm64 for Apple silicon, macos-x64 for Intel. Unzip, move Plaid.app to Applications, open it once, then allow it in System Settings › Privacy & Security › Open Anyway. Grant Accessibility and Microphone when asked. Releases share one self-signed certificate, so the grants carry over to updates.
           - Windows 10 1809+ or 11: unzip and run plaid.exe; on the SmartScreen prompt choose More info › Run anyway.
           EOF
-          )"
+          cat notes.md
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" Plaid-*.zip --repo "$GITHUB_REPOSITORY" --title "Plaid $GITHUB_REF_NAME" --generate-notes --notes-file notes.md

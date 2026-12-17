@@ -446,14 +446,14 @@ impl Commands {
             .when(i > 0, |d| d.border_t_1().border_color(hexa(LINE)))
             .cursor_pointer()
             .hover(|s| s.bg(hexa(0xffffff08)))
-            .child(icon(
-                if open {
-                    "plaid/chev-down.svg"
-                } else {
-                    "plaid/chev-right.svg"
+            .child(icon("plaid/chev-right.svg", 11., hex(TEXT3)).with_spring(
+                "chev",
+                snap(open),
+                |s, p| {
+                    s.with_transformation(Transformation::rotate(radians(
+                        p.0 * std::f32::consts::FRAC_PI_2,
+                    )))
                 },
-                11.,
-                hex(TEXT3),
             ))
             .child(
                 div()

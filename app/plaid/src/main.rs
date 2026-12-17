@@ -7,6 +7,7 @@
 //   plaid --store-key     read the API key from stdin into this app's credential store
 //   plaid --learn-report  learned-rule evidence from the records: active, suggested, dropped (read-only)
 //   plaid --update        install the latest release into this app bundle now (no relaunch)
+//   plaid --updated [page]  normal run after an in-app update; a manual one reopens settings on `page`
 //   plaid --snapshot <dir> [page]  (feature `snapshot`) render settings pages offscreen to PNGs with fixture data
 //   plaid --ui-check <dir>         (feature `snapshot`) click through settings pages offscreen, assert on writes
 // Windows release builds are GUI-subsystem (no console window); redirected stdin/stdout still work.
@@ -57,7 +58,8 @@ fn main() {
         #[cfg(all(feature = "snapshot", any(target_os = "macos", target_os = "linux")))]
         Some("--ui-check") => Some(ui::snapshot::check(&args[2..])),
         // A flag this build doesn't know (e.g. --snapshot without the feature) must not start the normal app.
-        Some(a) if a.starts_with("--") && a != "--hud-test" => {
+        // --updated [page]: relaunched by an in-app update.
+        Some(a) if a.starts_with("--") && a != "--hud-test" && a != "--updated" => {
             Some(Err(format!("unknown argument {a}")))
         }
         _ => None,
@@ -86,7 +88,7 @@ fn main() {
         mac::reopen_always();
         let hud = hud::open(cx).expect("hud window");
         if let Err(e) = tray::install(cx, |c, cx| match c {
-            tray::Command::Quit => cx.quit(),
+            tray::Command::Quit => update::quit(cx),
             tray::Command::Overview => ui::open(ui::Page::Overview, cx),
             tray::Command::History => ui::open(ui::Page::History, cx),
             tray::Command::Settings => ui::open(ui::Page::General, cx),
@@ -98,7 +100,9 @@ fn main() {
             let hold = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2);
             return hud_test(hud, hold, cx);
         }
-        run(hud, cx);
+        let updated =
+            (args.get(1).map(String::as_str) == Some("--updated")).then(|| args.get(2).cloned());
+        run(hud, updated, cx);
     });
 }
 
@@ -116,10 +120,14 @@ fn install_panic_hook() {
 
 /// The dictation loop: hotkey, mic and ASR threads post to one channel; the controller handles each message on
 /// the main thread, then the HUD and the hotkey's view of the controller are updated.
-fn run(hud: WindowHandle<hud::Hud>, cx: &mut App) {
+/// `updated`: relaunched by an in-app update, with the settings page to reopen.
+fn run(hud: WindowHandle<hud::Hud>, updated: Option<Option<String>>, cx: &mut App) {
     let (tx, rx) = async_channel::unbounded::<Msg>();
     let state = std::sync::Arc::new(hotkey::State::default());
     install_hotkey(tx.clone(), state.clone());
+    // Read once: a later change to the system setting applies at the next launch.
+    #[cfg(target_os = "macos")]
+    cx.set_reduce_motion(mac::reduce_motion());
     cx.set_global(ui::Live {
         tx: tx.clone(),
         keys: state.clone(),
@@ -132,16 +140,22 @@ fn run(hud: WindowHandle<hud::Hud>, cx: &mut App) {
     driver.restore_clipboard_on_quit(cx);
     let mut ctl = Controller::new(Store::load(&config::data_dir()));
     trace::log(&format!(
-        "launch {} data={}",
+        "launch {} data={}{}",
         env!("CARGO_PKG_VERSION"),
-        config::data_dir().display()
+        config::data_dir().display(),
+        match &updated {
+            Some(Some(page)) => format!(" updated reopen={page}"),
+            Some(None) => " updated".into(),
+            None => String::new(),
+        }
     ));
     if !config::actions().0.is_empty() {
         crate::run::prewarm();
     }
-    update::start(cx);
     login::default_on();
-    if ui::onboarding::needed() {
+    let onboarding = ui::onboarding::needed();
+    update::start(updated.flatten().filter(|_| !onboarding).as_deref(), cx);
+    if onboarding {
         ui::onboarding::open(cx);
     }
     cx.spawn(async move |cx| {

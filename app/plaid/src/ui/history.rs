@@ -827,7 +827,7 @@ impl History {
                 .items_center()
                 .gap(px(6.))
                 .px(px(2.))
-                .when(busy, |d| d.child(spinner(11., TEXT2, 0)))
+                .when(busy, |d| d.child(spinner(11., TEXT2)))
                 .child(hint(text).text_color(hex(TEXT))),
         )
     }

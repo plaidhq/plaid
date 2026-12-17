@@ -1910,10 +1910,24 @@ pub(super) fn check(ui: &mut super::snapshot::Ui) -> Result<(), String> {
     // Cloud mode checks through Plaid Cloud: no hint once signed in, the hint while signed out.
     let set = |k: &str, v: serde_json::Value| config::set(k, v).map_err(|e| e.to_string());
     set("serviceMode", "cloud".into())?;
-    ui.open(Page::Dictionary, super::Facts { cloud_token: true, ..facts() })?;
-    expect("cloud signed in: no no-LLM hint", !ui.has("open-service"), &None)?;
+    ui.open(
+        Page::Dictionary,
+        super::Facts {
+            cloud_token: true,
+            ..facts()
+        },
+    )?;
+    expect(
+        "cloud signed in: no no-LLM hint",
+        !ui.has("open-service"),
+        &None,
+    )?;
     ui.open(Page::Dictionary, facts())?;
-    expect("cloud signed out: no-LLM hint", ui.has("open-service"), &None)?;
+    expect(
+        "cloud signed out: no-LLM hint",
+        ui.has("open-service"),
+        &None,
+    )?;
     set("serviceMode", serde_json::Value::Null)?;
     ui.open(Page::Dictionary, facts())?;
 

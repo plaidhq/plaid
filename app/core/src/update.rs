@@ -66,6 +66,19 @@ pub fn parse(json: &str, suffix: &str) -> Result<Release, String> {
     })
 }
 
+/// The user-facing part of release notes: the lines above the first `---` line (CHANGELOG.md's section for the
+/// release; install notes follow the rule). Notes without the rule have none.
+pub fn changelog(notes: &str) -> String {
+    let mut lines = Vec::new();
+    for line in notes.lines() {
+        if line.trim() == "---" {
+            return lines.join("\n").trim().to_owned();
+        }
+        lines.push(line.trim_end());
+    }
+    String::new()
+}
+
 /// True when `candidate` is a strictly higher dotted version than `current` (numeric parts; "0.11.10" >
 /// "0.11.9"). Anything unparsable is not newer.
 pub fn newer(candidate: &str, current: &str) -> bool {
@@ -147,6 +160,18 @@ mod tests {
         assert!(!newer("0.11.41", "0.11.42"));
         assert!(!newer("0.11.x", "0.11.1"));
         assert!(!newer("", "0.11.1"));
+    }
+
+    #[test]
+    fn changelog_above_rule() {
+        assert_eq!(
+            changelog(
+                "- 更新后重新打开窗口\r\n- 自动安装\r\n\r\n---\r\nNot notarized.\r\n---\r\nx"
+            ),
+            "- 更新后重新打开窗口\n- 自动安装"
+        );
+        assert_eq!(changelog("Not notarized.\n\n**Full Changelog**: x"), "");
+        assert_eq!(changelog("---\nNot notarized."), "");
     }
 
     #[test]

@@ -15,7 +15,7 @@ pub enum Command {
 }
 
 struct Tray {
-    _icon: TrayIcon,
+    icon: TrayIcon,
     menu: Menu,
     /// "重启以更新到 x" / "下载新版本 x…" and its separator, at the top while an update is offered.
     update: MenuItem,
@@ -23,6 +23,23 @@ struct Tray {
     shown: bool,
 }
 impl Global for Tray {}
+
+/// Setting that hides the menu bar icon (macOS only: there relaunching Plaid opens the window instead).
+pub const SHOW_KEY: &str = "menuBarIcon";
+
+/// Whether the icon should show: on unless the setting turned it off.
+pub fn wanted() -> bool {
+    cfg!(not(target_os = "macos")) || crate::config::value(SHOW_KEY).as_deref() != Some("0")
+}
+
+/// Shows or hides the icon; its menu and update item stay as they are.
+pub fn show(on: bool, cx: &mut App) {
+    if let Some(t) = cx.try_global::<Tray>()
+        && let Err(e) = t.icon.set_visible(on)
+    {
+        crate::trace::log(&format!("tray: {e}"));
+    }
+}
 
 /// Shows or hides the update item. `ready`: the update is staged and applying it restarts Plaid.
 pub fn offer_update(version: Option<&str>, ready: bool, cx: &mut App) {
@@ -80,8 +97,11 @@ pub fn install(cx: &mut App, on_command: impl Fn(Command, &mut App) + 'static) -
         .with_tooltip("Plaid")
         .with_menu(Box::new(menu.clone()))
         .build()?;
+    if !wanted() {
+        icon.set_visible(false)?;
+    }
     cx.set_global(Tray {
-        _icon: icon,
+        icon,
         menu,
         update: MenuItem::with_id("update", "", true, None),
         update_sep: PredefinedMenuItem::separator(),

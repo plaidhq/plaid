@@ -1,5 +1,5 @@
-//! First-run window: API key, permissions, hotkey. Opened at launch while the Volc key or (macOS) Accessibility
-//! is missing; the Accessibility prompt is asked from here instead of at launch.
+//! First-run window: API key, permissions, hotkey. Opened at launch while the Volc key (outside Cloud mode) or
+//! (macOS) Accessibility is missing; the Accessibility prompt is asked from here instead of at launch.
 use super::general::{key_name, offered, set_shortcut};
 use super::key_field::KeyField;
 use super::mav::*;
@@ -25,10 +25,15 @@ pub struct Onboarding {
     mic: Option<bool>,
 }
 
-/// Whether to show the window at launch.
+/// Whether to show the window at launch: no Volc key outside Cloud mode, or no Accessibility.
 pub fn needed() -> bool {
-    secret::get("apiKey").ok().flatten().is_none() || !super::trusted()
+    (!config::cloud() && secret::get("apiKey").ok().flatten().is_none()) || !super::trusted()
 }
+
+/// Set while the first-run window is open.
+pub struct Showing;
+
+impl Global for Showing {}
 
 impl Onboarding {
     pub fn new(
@@ -443,7 +448,7 @@ impl Render for Onboarding {
                             .px(px(32.))
                             .py(px(28.))
                             .overflow_hidden()
-                            .child(panel),
+                            .child(enter(div().child(panel), ("step", step))),
                     ),
             )
             .child(
@@ -574,8 +579,12 @@ pub fn open(cx: &mut App) {
         cx.new(|cx| Onboarding::new(0, model, window, cx))
     }) {
         Ok((handle, view)) => {
-            cx.on_window_closed(move |_, id| {
+            cx.set_global(Showing);
+            cx.on_window_closed(move |cx, id| {
                 if id == handle.window_id() {
+                    if cx.has_global::<Showing>() {
+                        cx.remove_global::<Showing>();
+                    }
                     os_activate(false);
                 }
             })

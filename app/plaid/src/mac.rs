@@ -46,6 +46,17 @@ pub fn trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+}
+
+/// Seconds since the last keyboard, mouse or trackpad input in this login session.
+pub fn idle_secs() -> f64 {
+    // kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType
+    unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) }
+}
+
 /// Accessibility check that shows the system prompt when missing. Only on a normal (user-started) launch.
 pub fn request_trust() -> bool {
     use core_foundation::dictionary::CFDictionary;
@@ -106,6 +117,11 @@ pub fn proxy() -> Option<plaid_core::llm::SystemProxy> {
         https: server("HTTPS"),
         bypass,
     })
+}
+
+/// System Settings › Accessibility › Display › Reduce motion.
+pub fn reduce_motion() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
 /// The icon of the app shown under `name` (a record's app), as a PNG `px` pixels square: from a running app with

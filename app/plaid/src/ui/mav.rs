@@ -71,6 +71,38 @@ pub fn tint(c: u32, alpha: u32) -> Hsla {
     hexa((c << 8) | alpha.min(255))
 }
 
+/// `a` → `b` (0xRRGGBB) at `t`, at full alpha.
+pub fn mix(a: u32, b: u32, t: f32) -> Hsla {
+    let (a, b) = (rgb(a), rgb(b));
+    let l = |x: f32, y: f32| x + (y - x) * t;
+    Rgba {
+        r: l(a.r, b.r),
+        g: l(a.g, b.g),
+        b: l(a.b, b.b),
+        a: 1.,
+    }
+    .into()
+}
+
+/// Critically damped spring for state changes on controls: about 0.1 s to 90%, no overshoot. A spring rests on
+/// its target when first drawn, so only changes move; it also retargets mid-flight on a quick second click.
+pub const SNAP: SpringConfig = SpringConfig::new(1296., 72., 1.);
+
+/// Spring between the two states of a control: 0 for off, 1 for on.
+pub fn snap(on: bool) -> SpringAnimation<bool> {
+    SpringAnimation::new(SNAP).to(on)
+}
+
+/// The settle-in used when something appears in place of something else (a page, an onboarding step): 180 ms fade
+/// while it rises 6 px.
+pub fn enter(el: Div, id: impl Into<ElementId>) -> AnimationElement<Div> {
+    el.relative().with_animation(
+        id,
+        Animation::new(std::time::Duration::from_millis(180)).with_easing(ease_out_quint()),
+        |d, t| d.opacity(t).top(px((1. - t) * 6.)),
+    )
+}
+
 const CJK: [&str; 4] = [
     "PingFang SC",
     "Hiragino Sans GB",
@@ -556,7 +588,8 @@ pub struct MenuEntry {
 /// Height of one `menu` row; callers that line the checked row up with the button use it.
 pub const MENU_ROW: f32 = 28.;
 
-/// The open menu of a pop-up: raised dark panel, cyan wash under the pointer.
+/// The open menu of a pop-up: raised dark panel, cyan wash under the pointer. It fades in while dropping 4 px into
+/// place; callers style the returned outer box, which only holds the panel.
 pub fn menu(
     id: impl Into<SharedString>,
     width: f32,
@@ -565,9 +598,8 @@ pub fn menu(
 ) -> Stateful<Div> {
     let id: SharedString = id.into();
     let on_pick = std::rc::Rc::new(on_pick);
-    // Occlude: a click on an entry must not also reach the control drawn under the menu.
-    hit(id.clone())
-        .occlude()
+    let panel = div()
+        .relative()
         .min_w(px(width))
         .p(px(4.))
         .rounded(px(10.))
@@ -575,7 +607,7 @@ pub fn menu(
         .border_1()
         .border_color(hexa(LINE3))
         .shadow(vec![shadow(0., 12., 32., 0., 0x000000a0, false)])
-        .children(items.into_iter().enumerate().map(move |(i, it)| {
+        .children(items.into_iter().enumerate().map(|(i, it)| {
             let pick = on_pick.clone();
             let row = hit(SharedString::from(format!("{id}-{i}")))
                 .h(px(MENU_ROW))
@@ -595,34 +627,49 @@ pub fn menu(
                 .then(|| div().my(px(4.)).mx(px(6.)).h(px(1.)).bg(hexa(LINE2)));
             div().child(row).children(rule)
         }))
+        .with_animation(
+            "appear",
+            Animation::new(std::time::Duration::from_millis(120)).with_easing(ease_out_quint()),
+            |d, t| d.opacity(t).top(px((t - 1.) * 4.)),
+        );
+    // Occlude: a click on an entry must not also reach the control drawn under the menu.
+    hit(id).occlude().child(panel)
 }
 
 // --- Switches, radios, segmented -------------------------------------------------------------------------------
 
-/// The bare switch: cyan with a glow when on.
-pub fn switch(on: bool) -> Div {
-    let track = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .w(px(32.))
-        .h(px(18.))
-        .p(px(2.))
-        .rounded_full();
-    let knob = div().size(px(14.)).rounded_full();
-    if on {
-        track
-            .justify_end()
-            .bg(hex(CYAN))
-            .shadow(vec![glow(CYAN, 10., 0x55)])
-            .child(knob.bg(hex(BG)))
-    } else {
-        track
-            .bg(hex(RAISED2))
-            .border_1()
-            .border_color(hexa(LINE3))
-            .child(knob.bg(hex(TEXT2)))
-    }
+/// The bare switch: cyan with a glow when on. The knob slides and the colors cross over when it flips.
+pub fn switch(on: bool) -> impl IntoElement {
+    div().with_spring("switch", snap(on), |d, p| {
+        let t = p.0.clamp(0., 1.);
+        let a = |max: u32, t: f32| (max as f32 * t).round() as u32;
+        d.relative()
+            .flex_none()
+            .w(px(32.))
+            .h(px(18.))
+            .rounded_full()
+            .bg(mix(RAISED2, CYAN, t))
+            .shadow(vec![
+                glow(CYAN, 10., a(0x55, t)),
+                shadow(
+                    0.,
+                    0.,
+                    0.,
+                    1.,
+                    (LINE3 & !0xff) | a(LINE3 & 0xff, 1. - t),
+                    true,
+                ),
+            ])
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.))
+                    .left(px(2. + 14. * p.0))
+                    .size(px(14.))
+                    .rounded_full()
+                    .bg(mix(TEXT2, BG, t)),
+            )
+    })
 }
 
 /// Switch with its label; the whole row is the hit target.
@@ -694,6 +741,7 @@ pub fn segmented(
         .border_color(hexa(LINE))
         .children(items.iter().enumerate().map(|(i, label)| {
             let pick = on_pick.clone();
+            let on = i == selected;
             hit(SharedString::from(format!("{id}-{i}")))
                 .flex()
                 .items_center()
@@ -701,15 +749,15 @@ pub fn segmented(
                 .rounded_full()
                 .text_size(px(12.))
                 .whitespace_nowrap()
-                .map(|s| {
-                    if i == selected {
-                        s.bg(hex(RAISED2)).text_color(hex(TEXT))
-                    } else {
-                        s.text_color(hex(TEXT2)).hover(|s| s.text_color(hex(TEXT)))
-                    }
-                })
+                .when(!on, |s| s.hover(|s| s.text_color(hex(TEXT))))
                 .child(label.to_string())
                 .on_click(move |_, w, cx| pick(i, w, cx))
+                // The pill fades over from the old choice to the new one.
+                .with_spring(("seg", i), snap(on), |s, p| {
+                    let t = p.0.clamp(0., 1.);
+                    s.bg(tint(RAISED2, (255. * t) as u32))
+                        .text_color(mix(TEXT2, TEXT, t))
+                })
         }))
 }
 
@@ -726,14 +774,14 @@ pub fn disclosure(
         .gap(px(6.))
         .text_color(hex(TEXT2))
         .hover(|s| s.text_color(hex(TEXT)))
-        .child(icon(
-            if open {
-                "plaid/chev-down.svg"
-            } else {
-                "plaid/chev-right.svg"
+        .child(icon("plaid/chev-right.svg", 12., hex(TEXT2)).with_spring(
+            "chev",
+            snap(open),
+            |s, p| {
+                s.with_transformation(Transformation::rotate(radians(
+                    p.0 * std::f32::consts::FRAC_PI_2,
+                )))
             },
-            12.,
-            hex(TEXT2),
         ))
         .child(label.into())
         .on_click(move |_, w, cx| on_toggle(w, cx))
@@ -902,10 +950,18 @@ pub fn table_well() -> Div {
 
 // --- Spinner ---------------------------------------------------------------------------------------------------
 
-/// Twelve-spoke progress indicator; `phase` rotates the bright spoke.
-pub fn spinner(size: f32, color: u32, phase: usize) -> Div {
-    div()
-        .relative()
+/// Twelve-spoke progress indicator; the bright spoke goes round once a second (stands still under Reduce Motion).
+pub fn spinner(size: f32, color: u32) -> impl IntoElement {
+    div().with_animation(
+        "spinner",
+        Animation::new(std::time::Duration::from_secs(1)).repeat(),
+        move |d, t| spokes(d, size, color, (t * 12.) as usize % 12),
+    )
+}
+
+/// The spinner at one step: `phase` is the bright spoke.
+fn spokes(d: Div, size: f32, color: u32, phase: usize) -> Div {
+    d.relative()
         .size(px(size))
         .flex_none()
         .children((0..12).map(|i| {

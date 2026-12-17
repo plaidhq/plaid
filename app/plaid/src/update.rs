@@ -1,10 +1,13 @@
 //! In-app updates. A check runs shortly after launch and every 30 min (failures only logged), or from 设置 › 关于
 //! (failures shown). On macOS a newer release is downloaded, verified against GitHub's digest and unpacked in
-//! the background; the settings header then offers it (更新 / 稍后 / 忽略此版本) and the tray keeps a quiet entry.
-//! Applying swaps the bundle in place and relaunches, never during a dictation. A skipped version (updateSkip)
-//! is neither downloaded nor offered by the periodic check; a newer one is. Where the app can't replace itself (Windows for now, a bare binary, a
-//! translocated or read-only bundle) the release page is opened instead.
-use crate::{os, trace};
+//! the background, then installed without asking: once the Mac has had no input for 5 min, nothing is being
+//! dictated and no settings window is open (updateAuto, on unless "0"), or on 退出 from the tray. The footer, the
+//! tray and 关于 install it right away; that relaunch reopens the settings window on the same page. Either way the
+//! next settings window says which version was installed, with its changelog (the release notes above `---`).
+//! Where the app can't replace itself (Windows for now, a bare binary, a translocated or read-only bundle) the
+//! release page is opened instead.
+use crate::ui::Page;
+use crate::{config, os, trace};
 use gpui_kit::*;
 use plaid_core::update::{self, Release};
 use std::path::{Path, PathBuf};
@@ -12,6 +15,10 @@ use std::time::Duration;
 
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 const EVERY: Duration = Duration::from_secs(30 * 60);
+/// How often a staged update looks for its moment to install.
+const POLL: Duration = Duration::from_secs(2);
+/// Input idle time before a staged update installs on its own.
+const IDLE_SECS: f64 = 5. * 60.;
 
 #[derive(Clone, Debug, Default)]
 pub enum State {
@@ -23,19 +30,25 @@ pub enum State {
     /// Newer, but installed by hand from the release page.
     Available(Release),
     Downloading(Release),
-    /// Unpacked and verified; applying swaps this bundle in.
+    /// Unpacked and verified; installing swaps this bundle in.
     Ready(Release, PathBuf),
-    /// A manual check or a download failed.
+    /// A manual check, a download or an install failed.
     Failed(String),
 }
 
 #[derive(Default)]
 pub struct Updater {
     pub state: State,
-    /// Set when "restart to update" was clicked during a dictation.
-    pub busy_note: bool,
-    /// The version 稍后 was clicked for; the header leaves it alone until the next launch.
-    pub later: Option<String>,
+    /// Install was clicked during a dictation: installs when it ends, then reopens this page.
+    pub queued: Option<Page>,
+    /// Installing: the window is about to close.
+    pub restarting: bool,
+    /// The changelog of this version when the updater installed it (may be empty).
+    pub installed: Option<String>,
+    /// The settings window hasn't yet said "已更新到" for this version.
+    pub unseen: bool,
+    /// This copy can replace itself (`bundle()`), so 自动安装 applies.
+    pub can_install: bool,
 }
 
 impl Global for Updater {}
@@ -48,39 +61,36 @@ impl Updater {
             _ => None,
         }
     }
+}
 
-    /// The version the settings header offers: not snoozed (稍后) or skipped (忽略此版本).
-    pub fn prompt(&self) -> Option<&str> {
-        self.offer()
-            .filter(|v| self.later.as_deref() != Some(*v) && !skipped(v))
+/// Installs staged updates on their own (default on).
+pub fn auto() -> bool {
+    crate::ui::on_unless_zero("updateAuto")
+}
+
+/// Starts the periodic check and the watch for a moment to install. `reopen` is the page a manual install asked
+/// the new process to open (`--updated <page>`).
+pub fn start(reopen: Option<&str>, cx: &mut App) {
+    let current = env!("CARGO_PKG_VERSION");
+    let installed = config::raw("updatedTo").as_deref() == Some(current);
+    let app = bundle();
+    cx.set_global(Updater {
+        installed: installed.then(|| config::raw("updateNotes").unwrap_or_default()),
+        unseen: installed && config::raw("updateSeen").as_deref() != Some(current),
+        can_install: app.is_some(),
+        ..Default::default()
+    });
+    if let Some(app) = app {
+        // The previous version, moved aside by the install; kept until this one has started.
+        cx.background_executor()
+            .spawn(async move {
+                let _ = std::fs::remove_dir_all(old_path(&app));
+            })
+            .detach();
     }
-}
-
-fn skipped(version: &str) -> bool {
-    crate::config::raw("updateSkip").as_deref() == Some(version)
-}
-
-/// 稍后: hide the header offer until the next launch; the footer, tray and 关于 keep theirs.
-pub fn later(cx: &mut App) {
-    let u = cx.default_global::<Updater>();
-    u.later = u.offer().map(str::to_owned);
-    cx.refresh_windows();
-}
-
-/// 忽略此版本: never offer this version again; a newer release is offered as usual.
-pub fn skip(cx: &mut App) {
-    if let Some(v) = cx.default_global::<Updater>().offer().map(str::to_owned) {
-        trace::log(&format!("update: skipping {v}"));
-        if let Err(e) = crate::config::set("updateSkip", v.into()) {
-            trace::log(&format!("settings: updateSkip: {e}"));
-        }
+    if let Some(page) = reopen.and_then(Page::from_slug) {
+        crate::ui::open(page, cx);
     }
-    cx.refresh_windows();
-}
-
-/// Starts the periodic check.
-pub fn start(cx: &mut App) {
-    cx.set_global(Updater::default());
     cx.spawn(async move |cx| {
         cx.background_executor().timer(FIRST_CHECK).await;
         loop {
@@ -89,12 +99,33 @@ pub fn start(cx: &mut App) {
         }
     })
     .detach();
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(POLL).await;
+            cx.update(tick);
+        }
+    })
+    .detach();
+}
+
+/// The settings window that showed "已更新到" closed, or its × was clicked: don't say it again.
+pub fn seen(cx: &mut App) {
+    let u = cx.default_global::<Updater>();
+    if !u.unseen {
+        return;
+    }
+    u.unseen = false;
+    if let Err(e) = config::set("updateSeen", env!("CARGO_PKG_VERSION").into()) {
+        trace::log(&format!("settings: updateSeen: {e}"));
+    }
+    cx.refresh_windows();
 }
 
 fn set(state: State, cx: &mut App) {
     let u = cx.default_global::<Updater>();
     u.state = state;
-    u.busy_note = false;
+    u.queued = None;
+    u.restarting = false;
     let offer = u.offer().map(str::to_owned);
     let ready = matches!(u.state, State::Ready(..));
     crate::tray::offer_update(offer.as_deref(), ready, cx);
@@ -117,9 +148,6 @@ pub fn check(manual: bool, cx: &mut App) {
     cx.spawn(async move |cx| {
         let result = task.await;
         cx.update(|cx| match result {
-            Ok(r) if !manual && skipped(&r.version) => {
-                trace::log(&format!("update: {} skipped", r.version));
-            }
             Ok(r) if update::newer(&r.version, env!("CARGO_PKG_VERSION")) => {
                 trace::log(&format!("update: {} available", r.version));
                 fetch(r, cx);
@@ -172,41 +200,119 @@ fn fetch(r: Release, cx: &mut App) {
     .detach();
 }
 
-/// The tray / settings action: restart into the staged update, or open the release page.
+/// The controller's flag for "esc would cancel something": recording, finishing, refining, or a command
+/// confirmation on screen.
+fn busy(cx: &App) -> bool {
+    cx.try_global::<crate::ui::Live>()
+        .is_some_and(|l| l.keys.busy())
+}
+
+#[cfg(target_os = "macos")]
+fn idle_secs() -> f64 {
+    os::idle_secs()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn idle_secs() -> f64 {
+    0.
+}
+
+/// Every POLL while an update is staged: a queued install once the dictation is over; otherwise, with
+/// updateAuto, a silent one once the user is away.
+fn tick(cx: &mut App) {
+    let u = cx.default_global::<Updater>();
+    if !matches!(u.state, State::Ready(..)) || u.restarting || busy(cx) {
+        return;
+    }
+    if let Some(page) = cx.default_global::<Updater>().queued.take() {
+        return install(Then::Reopen(page), cx);
+    }
+    if auto() && !crate::ui::is_open(cx) && idle_secs() >= IDLE_SECS {
+        install(Then::Relaunch, cx);
+    }
+}
+
+/// The footer / tray / 关于 action: restart into the staged update (now, or once the dictation ends), or open
+/// the release page.
 pub fn apply(cx: &mut App) {
-    let state = cx.default_global::<Updater>().state.clone();
-    match state {
+    let u = cx.default_global::<Updater>();
+    if u.restarting {
+        return;
+    }
+    match u.state.clone() {
         State::Available(r) => crate::ui::open_url(&r.page),
-        State::Ready(r, staged) => {
-            // The controller's flag for "esc would cancel something": recording, finishing, refining, or a
-            // command confirmation on screen.
-            if cx
-                .try_global::<crate::ui::Live>()
-                .is_some_and(|l| l.keys.busy())
-            {
-                cx.default_global::<Updater>().busy_note = true;
+        State::Ready(..) => {
+            let page = crate::ui::current_page(cx).unwrap_or(Page::About);
+            if busy(cx) {
+                cx.default_global::<Updater>().queued = Some(page);
                 cx.refresh_windows();
                 return;
             }
-            let Some(app) = bundle() else {
-                return crate::ui::open_url(&r.page);
-            };
-            match swap(&app, &staged) {
-                Ok(old) => {
-                    trace::log(&format!("update: installing {}", r.version));
-                    if let Err(e) = relaunch(&app, &old) {
-                        trace::log(&format!("update relaunch: {e}"));
-                    }
-                    cx.quit();
-                }
-                Err(e) => {
-                    trace::log(&format!("update install: {e}"));
-                    set(State::Failed(format!("安装失败：{e}")), cx);
-                }
-            }
+            install(Then::Reopen(page), cx);
         }
         _ => {}
     }
+}
+
+/// Tray 退出: install a staged update on the way out (the next launch runs it), then quit.
+pub fn quit(cx: &mut App) {
+    let u = cx.default_global::<Updater>();
+    if matches!(u.state, State::Ready(..)) && !u.restarting {
+        return install(Then::Quit, cx);
+    }
+    cx.quit();
+}
+
+enum Then {
+    /// A manual install: the new process opens the settings window on this page.
+    Reopen(Page),
+    /// An automatic one: the new process stays in the menu bar.
+    Relaunch,
+    Quit,
+}
+
+/// Swaps the staged bundle in and quits (after a frame showing "正在重启…" when a window is open). A failed swap
+/// leaves this version running and says why in 关于.
+fn install(then: Then, cx: &mut App) {
+    let State::Ready(r, staged) = cx.default_global::<Updater>().state.clone() else {
+        return;
+    };
+    let Some(app) = bundle() else {
+        return crate::ui::open_url(&r.page);
+    };
+    cx.default_global::<Updater>().restarting = true;
+    cx.refresh_windows();
+    cx.spawn(async move |cx| {
+        if matches!(then, Then::Reopen(_)) {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+        }
+        cx.update(|cx| {
+            if let Err(e) = swap(&app, &staged) {
+                trace::log(&format!("update install: {e}"));
+                return set(State::Failed(format!("安装失败：{e}")), cx);
+            }
+            trace::log(&format!("update: installing {}", r.version));
+            let _ = config::set("updatedTo", r.version.clone().into());
+            let _ = config::set("updateNotes", update::changelog(&r.notes).into());
+            let page = match then {
+                Then::Reopen(p) => Some(p.slug()),
+                Then::Relaunch => None,
+                Then::Quit => return cx.quit(),
+            };
+            if let Err(e) = relaunch(&app, page) {
+                // Can't come back on its own: keep running (from the moved-aside bundle) rather than vanish.
+                trace::log(&format!("update relaunch: {e}"));
+                return set(
+                    State::Failed(format!("已安装 {}，请退出后重新打开 Plaid", r.version)),
+                    cx,
+                );
+            }
+            cx.quit();
+        });
+    })
+    .detach();
 }
 
 /// `plaid --update`: the same check, download and swap without the UI or a relaunch.
@@ -300,8 +406,7 @@ pub fn stage(zip: &Path, dir: &Path, app: &Path, version: &str) -> Result<PathBu
 
 /// Moves `app` aside and copies `staged` in its place; on failure puts `app` back. Returns the moved-aside path.
 pub fn swap(app: &Path, staged: &Path) -> Result<PathBuf, String> {
-    let name = app.file_name().ok_or("no name")?.to_string_lossy();
-    let old = app.with_file_name(format!(".{name}.old"));
+    let old = old_path(app);
     let _ = std::fs::remove_dir_all(&old);
     std::fs::rename(app, &old).map_err(|e| e.to_string())?;
     let copied = std::process::Command::new("ditto")
@@ -318,17 +423,35 @@ pub fn swap(app: &Path, staged: &Path) -> Result<PathBuf, String> {
     Err(format!("复制失败：{copied:?}"))
 }
 
-/// Once this process has exited: delete the old bundle, open the new one.
-fn relaunch(app: &Path, old: &Path) -> std::io::Result<()> {
-    std::process::Command::new("/bin/sh")
+/// Where `swap` moves the running bundle: `.Plaid.app.old` next to it.
+fn old_path(app: &Path) -> PathBuf {
+    let name = app.file_name().unwrap_or_default().to_string_lossy();
+    app.with_file_name(format!(".{name}.old"))
+}
+
+/// Once this process has exited, opens the new bundle with `--updated [page]`. Its own process group and no
+/// inherited stdio, so nothing ties it to this process.
+#[cfg(unix)]
+fn relaunch(app: &Path, page: Option<&str>) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    Command::new("/bin/sh")
         .arg("-c")
-        .arg(r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; rm -rf "$2"; open "$3""#)
-        .arg("sh")
-        .arg(std::process::id().to_string())
-        .arg(old)
+        .arg(r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; shift; exec /usr/bin/open "$0" --args --updated "$@""#)
         .arg(app)
+        .arg(std::process::id().to_string())
+        .args(page)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map(drop)
+}
+
+#[cfg(not(unix))]
+fn relaunch(_: &Path, _: Option<&str>) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(all(test, target_os = "macos"))]

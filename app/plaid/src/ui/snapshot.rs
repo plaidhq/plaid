@@ -337,58 +337,79 @@ fn check_general(ui: &mut Ui) -> Result<(), String> {
         copied.contains(env!("CARGO_PKG_VERSION")) && copied.contains("\"arch\""),
         &None,
     )?;
-    // A staged update (never clicked here: applying would open the release page).
-    let ready = crate::update::Updater {
-        state: crate::update::State::Ready(
-            plaid_core::update::Release {
-                version: "0.99.0".into(),
-                page: String::new(),
-                notes: String::new(),
-                asset: None,
-            },
-            Default::default(),
-        ),
-        busy_note: true,
-        later: None,
+    // A staged update (never clicked here: there is no bundle to swap).
+    let release = plaid_core::update::Release {
+        version: "0.99.0".into(),
+        page: String::new(),
+        notes: "- 更新后重新打开窗口\n- 空闲时自动安装\n---\nNot notarized.".into(),
+        asset: None,
     };
-    let staged = ready.state.clone();
-    ui.cx.update(|cx| cx.set_global(ready));
-    ui.frame()?;
-    expect(
-        "update offered in card and header",
-        ui.has("update-apply")
-            && ui.has("update-now")
-            && !ui.has("footer-update")
-            && !ui.has("update-check"),
-        &None,
-    )?;
-    ui.shot("about-update")?;
-    // 稍后 moves the offer from the header to the footer; 忽略此版本 drops it from both.
-    ui.click("update-later")?;
-    expect(
-        "later: footer only",
-        !ui.has("update-now") && ui.has("footer-update"),
-        &None,
-    )?;
     ui.cx.update(|cx| {
         cx.set_global(crate::update::Updater {
-            state: staged,
+            state: crate::update::State::Ready(release.clone(), Default::default()),
+            can_install: true,
             ..Default::default()
         })
     });
     ui.frame()?;
-    ui.click("update-skip")?;
     expect(
-        "skipped: no offer",
-        !ui.has("update-now")
-            && !ui.has("footer-update")
-            && config::raw("updateSkip").as_deref() == Some("0.99.0"),
-        &config::raw("updateSkip"),
+        "update offered in card and footer, auto switch",
+        ui.has("update-apply")
+            && ui.has("footer-update")
+            && ui.has("updateAuto")
+            && !ui.has("update-check")
+            && !ui.has("updated-dismiss"),
+        &None,
+    )?;
+    ui.shot("about-update")?;
+    ui.click("updateAuto")?;
+    expect(
+        "auto install off",
+        !crate::update::auto(),
+        &config::raw("updateAuto"),
+    )?;
+    ui.click("updateAuto")?;
+    // Clicked during a dictation: queued.
+    ui.cx.update(|cx| {
+        cx.set_global(crate::update::Updater {
+            state: crate::update::State::Ready(release, Default::default()),
+            queued: Some(Page::About),
+            can_install: true,
+            ..Default::default()
+        })
+    });
+    ui.frame()?;
+    ui.shot("about-update-queued")?;
+    // The first window after the updater installed this version.
+    ui.cx.update(|cx| {
+        cx.set_global(crate::update::Updater {
+            installed: Some("- 更新后重新打开窗口".into()),
+            unseen: true,
+            ..Default::default()
+        })
+    });
+    ui.frame()?;
+    expect(
+        "installed: notice, changelog on 关于",
+        ui.has("updated-dismiss") && !ui.has("updated-notes") && !ui.has("footer-update"),
+        &None,
+    )?;
+    ui.shot("about-updated")?;
+    ui.click("updated-dismiss")?;
+    expect(
+        "notice dismissed",
+        !ui.has("updated-dismiss")
+            && config::raw("updateSeen").as_deref() == Some(env!("CARGO_PKG_VERSION")),
+        &config::raw("updateSeen"),
     )?;
     ui.cx
         .update(|cx| cx.set_global(crate::update::Updater::default()));
     ui.frame()?;
-    expect("no offer", !ui.has("footer-update"), &None)?;
+    expect(
+        "no offer, no auto switch without a bundle",
+        !ui.has("footer-update") && !ui.has("updateAuto"),
+        &None,
+    )?;
     ui.close()?;
 
     // No Volcengine key: the footer warning opens 服务.
@@ -442,6 +463,8 @@ impl Ui {
         cx.update(|cx| {
             gpui_kit::init(cx);
             super::init(cx);
+            // Shots and clicks see every animation and spring at its end: the offscreen clock doesn't run.
+            cx.set_reduce_motion(true);
         });
         Ok(Ui {
             cx,
